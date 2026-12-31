@@ -1,3 +1,4 @@
+import Foundation
 import SwiftCache
 
 @main
@@ -34,6 +35,21 @@ struct Benchmark {
                 _ = await cache.value(forKey: i % capacity)
             }
         }
+        // NSCache is an advisory-limit baseline, not an exact LRU implementation.
+        let foundation = NSCache<NSNumber, NSNumber>()
+        foundation.countLimit = capacity
+        let keys = (0..<capacity).map { NSNumber(value: $0) }
+        for key in keys { foundation.setObject(key, forKey: key) }
+        var foundationHits = 0
+        let elapsed = ContinuousClock().measure {
+            for i in 0..<operations {
+                if foundation.object(forKey: keys[i % capacity]) != nil { foundationHits += 1 }
+            }
+        }
+        let components = elapsed.components
+        let ns = Double(components.seconds) * 1e9 + Double(components.attoseconds) / 1e9
+        print("NSCache lookup (preboxed, synchronous): \(Int(ns / Double(operations) + 0.5)) ns/op (\(foundationHits)/\(operations) hits)")
+
         await measure("Insertion with eviction") {
             for i in 0..<operations {
                 await cache.insert(i, forKey: i + capacity)

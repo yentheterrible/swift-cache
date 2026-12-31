@@ -17,3 +17,11 @@ jobs:
       - run: swift build -c release -Xswiftc -warnings-as-errors
       - run: swift test -Xswiftc -warnings-as-errors
       - run: swift test -c release -Xswiftc -warnings-as-errors
+      - run: swift run -c release SwiftCacheBenchmarks
+      - name: Check Apple device SDKs
+        if: runner.os == 'macOS'
+        run: |
+          for specification in "iphoneos arm64-apple-ios16.0" "appletvos arm64-apple-tvos16.0" "watchos arm64_32-apple-watchos9.0"; do
+            read -r sdk target <<< "$specification"
+            xcrun --sdk "$sdk" swiftc -typecheck -parse-as-library -swift-version 6 -warnings-as-errors -target "$target" -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" Sources/SwiftCache/*.swift
+          done

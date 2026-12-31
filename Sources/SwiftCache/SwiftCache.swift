@@ -1,3 +1,7 @@
+#if os(macOS)
+import Dispatch
+#endif
+
 /// Lifetime counters for one cache. Each counter saturates at UInt64.max.
 public struct CacheStatistics: Sendable, Equatable {
     /// Successful lookups, including individual batch hits.
@@ -53,7 +57,25 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
+    private struct PendingLoad {
+        let id: UInt64
+        let task: Task<Value, any Error>
+        let cost: Int?
+        let ttl: Duration?
+    }
+
+    private var pendingLoads: [Key: PendingLoad] = [:]
+    private var nextLoadID: UInt64 = 0
     private var expirations: [Expiration] = []
+    private let automaticallyRemovesExpiredValues: Bool
+    private var cleanupTask: Task<Void, Never>?
+    private weak var scheduledNode: Node?
+    private var cleanupGeneration: UInt64 = 0
+
+    #if os(macOS)
+    private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private var memoryPressureGeneration: UInt64 = 0
+    #endif
     private let costOfValue: @Sendable (Value) -> Int
     private let countLimit: Int
     private let costLimit: Int
@@ -87,13 +109,19 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Uses the cost function when the caller omits an explicit cost.
     public init(
         countLimit: Int = .max, costLimit: Int = .max,
+        automaticallyRemovesExpiredValues: Bool = true,
         costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 }
     ) throws {
-        try self.init(countLimit: countLimit, costLimit: costLimit, costOfValue: costOfValue, now: { .now })
+        try self.init(
+            countLimit: countLimit, costLimit: costLimit,
+            automaticallyRemovesExpiredValues: automaticallyRemovesExpiredValues,
+            costOfValue: costOfValue, now: { .now }
+        )
     }
 
     init(
         countLimit: Int, costLimit: Int,
+        automaticallyRemovesExpiredValues: Bool = false,
         costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 },
         now: @escaping @Sendable () -> ContinuousClock.Instant
     ) throws {
@@ -101,7 +129,15 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         self.countLimit = countLimit
         self.costLimit = costLimit
         self.costOfValue = costOfValue
+        self.automaticallyRemovesExpiredValues = automaticallyRemovesExpiredValues
         self.now = now
+    }
+
+    deinit {
+        cleanupTask?.cancel()
+        #if os(macOS)
+        memoryPressureSource?.cancel()
+        #endif
     }
 
     /// Returns a live value and promotes it to most recently used. Records a hit or miss.
@@ -116,6 +152,42 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
             prepend(node)
         }
         return node.value
+    }
+
+    /// Returns a cached value or shares one asynchronous load for this key.
+    ///
+    /// The first caller supplies the loader, cost and lifetime. Cancelling one waiter
+    /// does not cancel the shared work. Explicit writes and removals invalidate a pending
+    /// load without affecting its existing waiters. Failed loads are never cached.
+    public func value(
+        forKey key: Key, cost: Int? = nil, ttl: Duration? = nil,
+        orInsert load: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        if let cached = value(forKey: key) { return cached }
+
+        let pending: PendingLoad
+        if let existing = pendingLoads[key] {
+            pending = existing
+        } else {
+            nextLoadID &+= 1
+            let task = Task.detached { try await load() }
+            pending = PendingLoad(id: nextLoadID, task: task, cost: cost, ttl: ttl)
+            pendingLoads[key] = pending
+        }
+
+        do {
+            let loaded = try await pending.task.value
+            if pendingLoads[key]?.id == pending.id {
+                pendingLoads[key] = nil
+                insert(loaded, forKey: key, cost: pending.cost, ttl: pending.ttl)
+            }
+            try Task.checkCancellation()
+            return loaded
+        } catch {
+            if pendingLoads[key]?.id == pending.id { pendingLoads[key] = nil }
+            throw error
+        }
     }
 
     /// Looks up keys in order in one actor call, recording each hit or miss, including duplicates.
@@ -138,6 +210,8 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         let cost = cost ?? costOfValue(value)
         guard cost >= 0, cost <= costLimit else { return false }
 
+        pendingLoads[key] = nil
+        defer { rescheduleCleanup() }
         let instant = now()
         purge(at: instant)
         if let old = entries[key] { remove(old) }
@@ -163,6 +237,8 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Removes a key and returns its value only if still live.
     @discardableResult
     public func removeValue(forKey key: Key) -> Value? {
+        pendingLoads[key] = nil
+        defer { rescheduleCleanup() }
         guard let node = liveNode(forKey: key) else { return nil }
         remove(node)
         return node.value
@@ -170,16 +246,93 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
 
     /// Drops all entries without inspecting their lifetimes or changing statistics.
     public func removeAll() {
+        pendingLoads.removeAll()
         first = nil
         last = nil
         entries.removeAll()
         expirations.removeAll()
         residentCost = 0
+        rescheduleCleanup()
     }
+
+    /// Evicts least recently used live entries until the supplied limits are met.
+    /// The original insertion limits remain unchanged.
+    public func trim(toCount count: Int, costLimit: Int = .max) throws {
+        guard count >= 0, costLimit >= 0 else { throw InvalidLimit() }
+        defer { rescheduleCleanup() }
+        purge(at: now())
+        while entries.count > count || residentCost > costLimit {
+            guard let victim = last else { break }
+            remove(victim)
+            counters.evictions.increment()
+        }
+    }
+
+    #if os(macOS)
+    /// Opt in to clearing the cache on macOS warning or critical memory pressure.
+    public func startMonitoringMemoryPressure() {
+        guard memoryPressureSource == nil else { return }
+        memoryPressureGeneration &+= 1
+        let generation = memoryPressureGeneration
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
+        source.setEventHandler { [weak self] in
+            Task { await self?.handleMemoryPressure(generation: generation) }
+        }
+        memoryPressureSource = source
+        source.activate()
+    }
+
+    /// Stops monitoring. An event queued before stopping will be ignored.
+    public func stopMonitoringMemoryPressure() {
+        memoryPressureGeneration &+= 1
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+    }
+
+    private func handleMemoryPressure(generation: UInt64) {
+        guard generation == memoryPressureGeneration, memoryPressureSource != nil else { return }
+        removeAll()
+    }
+    #endif
 
     /// Releases all expired entries without changing the recency of live entries.
     public func removeExpired() {
         if !expirations.isEmpty { purge(at: now()) }
+        rescheduleCleanup()
+    }
+
+    // Maintain a single timer for the earliest deadline; no polling while the
+    // heap is empty. Cap very long sleeps to avoid clock deadline overflow.
+    private func rescheduleCleanup() {
+        guard automaticallyRemovesExpiredValues else { return }
+        if let earliest = expirations.first, scheduledNode === earliest.node, cleanupTask != nil {
+            return
+        }
+        cleanupTask?.cancel()
+        cleanupTask = nil
+        scheduledNode = nil
+        cleanupGeneration &+= 1
+        guard let earliest = expirations.first else { return }
+        let elapsed = earliest.start.duration(to: now())
+        let remaining = elapsed >= earliest.ttl ? .zero : earliest.ttl - elapsed
+        let delay = min(remaining, .seconds(3600))
+        let generation = cleanupGeneration
+        scheduledNode = earliest.node
+        cleanupTask = Task.detached(priority: .background) { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            await self?.cleanupTimerFired(generation: generation)
+        }
+    }
+
+    private func cleanupTimerFired(generation: UInt64) {
+        guard generation == cleanupGeneration else { return }
+        cleanupTask = nil
+        scheduledNode = nil
+        removeExpired()
     }
 
     private func purge(at instant: ContinuousClock.Instant) {
@@ -194,6 +347,7 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         if let index = node.expirationIndex, expirations[index].isDue(at: now()) {
             remove(node)
             counters.expirations.increment()
+            rescheduleCleanup()
             return nil
         }
         return node
