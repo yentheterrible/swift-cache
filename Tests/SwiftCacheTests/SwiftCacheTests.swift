@@ -236,3 +236,24 @@ private typealias Cache = SwiftCache<Int, Int>
     #expect(await cache.peek(forKey: 0) == 0)
     #expect(await cache.statistics.expirations == expired + deadlines.count)
 }
+
+@available(macOS 15, iOS 18, tvOS 18, watchOS 11, *)
+@Test func unrelatedReadCatchesUpWithDelayedTimer() async throws {
+    final class Token: Sendable {}
+    let time = Mutex(ContinuousClock.Instant.now)
+    let cache = try SwiftCache<Int, Token>(
+        countLimit: 2, costLimit: 2, automaticallyRemovesExpiredValues: true,
+        now: { time.withLock { $0 } }
+    )
+    weak var reference: Token?
+    do {
+        let token = Token()
+        reference = token
+        await cache.insert(token, forKey: 1, ttl: .seconds(600))
+    }
+    #expect(reference != nil)
+    time.withLock { $0 += .seconds(600) }
+    _ = await cache.peek(forKey: 2)
+    #expect(reference == nil)
+    #expect(await cache.statistics.expirations == 1)
+}

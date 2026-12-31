@@ -90,11 +90,18 @@ private func waitForMisses(_ count: UInt64, in cache: SwiftCache<Int, Int>) asyn
     let second = Task { try await cache.value(forKey: 1, orInsert: { await gate.load() }) }
     try await waitForMisses(2, in: cache)
     first.cancel()
-    await gate.finish(7)
+    // A cancelled waiter must finish while the shared loader is still blocked.
+    let fallback = Task {
+        try await Task.sleep(for: .seconds(5))
+        Issue.record("Cancellation waited for the loader")
+        await gate.finish(7)
+    }
     do {
         _ = try await first.value
         Issue.record("Cancelled waiter returned a value")
     } catch is CancellationError {}
+    fallback.cancel()
+    await gate.finish(7)
     #expect(try await second.value == 7)
     #expect(await gate.starts == 1)
     #expect(await cache.peek(forKey: 1) == 7)
@@ -193,4 +200,78 @@ private func waitForMisses(_ count: UInt64, in cache: SwiftCache<Int, Int>) asyn
         await cache.insert(1, forKey: 1, ttl: .seconds(Int64.max))
     }
     #expect(reference == nil)
+}
+
+private typealias IntCache = SwiftCache<Int, Int>
+
+@Test func recursiveLoadsFailAndCanBeRetried() async throws {
+    let cache = try IntCache()
+    await #expect(throws: IntCache.LoadError.recursiveLoad) {
+        try await cache.value(forKey: 1) {
+            try await cache.value(forKey: 1) { 0 }
+        }
+    }
+    await #expect(throws: IntCache.LoadError.recursiveLoad) {
+        try await cache.value(forKey: 1) {
+            try await cache.value(forKey: 2) {
+                try await cache.value(forKey: 1) { 0 }
+            }
+        }
+    }
+    #expect(await cache.count == 0)
+    let value = try await cache.value(forKey: 1) {
+        try await cache.value(forKey: 2) { 42 }
+    }
+    #expect(value == 42)
+    #expect(await cache.count == 2)
+}
+
+@Test func independentLoadersCannotWaitOnEachOther() async throws {
+    let cache = try IntCache()
+    let gate = LoadGate()
+    func start(_ key: Int) -> Task<Int, any Error> {
+        Task {
+            try await cache.value(forKey: key) {
+                _ = await gate.load()
+                return try await cache.value(forKey: 3 - key) { 0 }
+            }
+        }
+    }
+    let a = start(1)
+    let b = start(2)
+    try await waitForMisses(2, in: cache)
+    await gate.finish(0)
+    for task in [a, b] {
+        await #expect(throws: IntCache.LoadError.recursiveLoad) { try await task.value }
+    }
+    #expect(await cache.count == 0)
+}
+
+@Test func loadLimitCountsRunningWorkEvenAfterInvalidation() async throws {
+    #expect(throws: IntCache.InvalidLimit.self) { try IntCache(loadLimit: -1) }
+    let cache = try IntCache(loadLimit: 1)
+    let gate = LoadGate()
+    let first = Task { try await cache.value(forKey: 1) { await gate.load() } }
+    try await waitForMisses(1, in: cache)
+    let joined = Task { try await cache.value(forKey: 1) { 99 } }
+    try await waitForMisses(2, in: cache)
+    await #expect(throws: IntCache.LoadError.limitExceeded) {
+        try await cache.value(forKey: 2) { 2 }
+    }
+    await cache.removeAll()
+    await #expect(throws: IntCache.LoadError.limitExceeded) {
+        try await cache.value(forKey: 1) { 0 }
+    }
+    await gate.finish(42)
+    #expect(try await first.value == 42)
+    #expect(try await joined.value == 42)
+    #expect(await cache.count == 0)
+    #expect(try await cache.value(forKey: 2, orInsert: { 2 }) == 2)
+
+    let disabled = try IntCache(loadLimit: 0)
+    await disabled.insert(1, forKey: 1)
+    #expect(try await disabled.value(forKey: 1, orInsert: { 2 }) == 1)
+    await #expect(throws: IntCache.LoadError.limitExceeded) {
+        try await disabled.value(forKey: 2) { 2 }
+    }
 }
