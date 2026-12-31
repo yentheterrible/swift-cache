@@ -49,7 +49,11 @@ let text = try await cache.value(forKey: "greeting", ttl: .seconds(30)) {
 }
 ```
 
-The first miss supplies the loader, cost and TTL. Other misses for the same key share its result or error. Successful results are inserted once, unless a later explicit write or removal invalidates that load. Rejected insertions still return the loaded value. Cancelling one waiter does not cancel shared work; a cancelled waiter throws after the load completes. Loaders run outside the cache actor. Keep application-specific limits on concurrent distinct-key loads.
+The first miss supplies the loader, cost and TTL. Other misses for the same key share its result or error. Successful results are inserted once, unless a later explicit write or removal invalidates that load. Rejected insertions still return the loaded value. Cancelling a waiter throws `CancellationError` without waiting for the loader. The shared load continues, even if all waiters cancel.
+
+Each cache allows 64 concurrent loaders by default. Set `loadLimit:` at initialization to change this. At capacity, hits and joins still succeed, but a new load throws `LoadError.limitExceeded` immediately. Zero disables new loads. Invalidated work occupies its slot until it finishes. Use timeouts inside loaders for work that could stall.
+
+A nested load that would form a dependency cycle in the cache throws `LoadError.recursiveLoad`. Detection relies on Swift task-local context. Avoid circular dependencies through independently detached tasks or independent caches.
 
 For multiple reads, `values(forKeys:)` processes the input in order in one actor call. Each key gets its own TTL check, recency update on a hit, and statistics, including duplicates. Missing entries produce nil in their original positions. Keep batches small enough to avoid delaying other tasks.
 
@@ -64,7 +68,7 @@ For multiple reads, `values(forKeys:)` processes the input in order in one actor
 
 A nil TTL means no expiration. A positive TTL expires when elapsed time reaches the TTL, measured with the monotonic `ContinuousClock`, including system sleep. The cache samples time once per insertion.
 
-An indexed min-heap tracks deadlines independently of recency. Before an accepted write evicts anything, the cache removes every entry due at the sampled time. Reading `count`, `totalCost` or `statistics` also clears all due entries. Single-key reads and removals check just their target. By default, a single task wakes at the earliest expiration to reclaim idle entries. Scheduling is best effort and may be delayed by task scheduling or process suspension. Pass `automaticallyRemovesExpiredValues: false` to disable the timer, and call `await cache.removeExpired()` for explicit cleanup.
+An indexed min-heap tracks deadlines independently of recency. Before an accepted write evicts anything, the cache removes every entry due at the sampled time. Reading `count`, `totalCost` or `statistics` also clears all due entries. With automatic cleanup enabled, reads and removals also reclaim all due entries if the timer is delayed. In manual mode they check only their target. By default, a single task wakes at the earliest expiration to reclaim idle entries. Scheduling is best effort and may be delayed by task scheduling or process suspension. Pass `automaticallyRemovesExpiredValues: false` to disable the timer, and call `await cache.removeExpired()` for explicit cleanup.
 
 Single and batched lookups record hits and misses. An expired lookup records both a miss and an expiration. Each discovered expiration counts once, even during `peek` or removal. Only live entries removed to meet insertion or explicit trim limits count as evictions. `removeValue(forKey:)` returns the removed value if live. `removeAll()` skips expiration checks and preserves all counters. Counters saturate at `UInt64.max`.
 
@@ -86,7 +90,7 @@ A dictionary indexes entries and a doubly linked list tracks recency. Weak links
 | Count, total cost, statistics or explicit cleanup | O(1 + e log(t + 2)) |
 | Clear | O(n) |
 
-Here n is the resident count, t the number with TTL, k all entries removed by an insert, h deadline additions and removals, and e expired entries reclaimed. A batch costs the sum of its lookups. Storage is O(n) plus retained container capacity, with one heap record per timed entry. Bounds exclude actor queueing, cost calculation, scheduled cleanup and user-defined destruction costs. Exact recency updates remain serialized; batching avoids some actor hops. Asynchronous loaders can execute concurrently without holding the cache actor.
+Automatic cleanup on a read or removal adds O(e log(t + 2)) when e entries are due. Here n is the resident count, t the number with TTL, k all entries removed by an insert, h deadline additions and removals, and e expired entries reclaimed. A batch costs the sum of its lookups. Storage is O(n) plus retained container capacity, with one heap record per timed entry. Bounds exclude actor queueing, cost calculation, scheduled cleanup and user-defined destruction costs. Exact recency updates remain serialized; batching avoids some actor hops. Asynchronous loaders execute outside the cache actor. Pending state requires space proportional to active loaders and waiters. Nested cycle checks can traverse that state, and completing a load resumes each of its waiters.
 
 ## Verification and benchmarks
 

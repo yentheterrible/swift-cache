@@ -21,9 +21,14 @@ private extension UInt64 {
     }
 }
 
+private enum LoadContext {
+    // Preserve the current loader in each cache across nested loader calls.
+    @TaskLocal static var loaders: [ObjectIdentifier: UInt64] = [:]
+}
+
 /// An actor-isolated LRU cache with per-entry expiration and configurable costs.
 public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
-    /// A negative count or cost limit was supplied.
+    /// A negative limit was supplied.
     public struct InvalidLimit: Error {}
 
     private final class Node {
@@ -58,15 +63,24 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    private struct PendingLoad {
-        let id: UInt64
-        let task: Task<Value, any Error>
-        let cost: Int?
-        let ttl: Duration?
+    /// A load could not start or join the requested work.
+    public enum LoadError: Error, Equatable {
+        /// Waiting would create a loader dependency cycle.
+        case recursiveLoad
+        /// All available loader slots are in use.
+        case limitExceeded
     }
 
-    private var pendingLoads: [Key: PendingLoad] = [:]
-    private var nextLoadID: UInt64 = 0
+    private struct Waiter {
+        let parent: UInt64?
+        let continuation: CheckedContinuation<Value, any Error>
+    }
+
+    // Invalidated loads still occupy a slot and serve their existing waiters.
+    private let loadLimit: Int
+    private var pendingLoads: [Key: UInt64] = [:]
+    private var activeLoads: [UInt64: [UInt64: Waiter]] = [:]
+    private var nextID: UInt64 = 0
     private var expirations: [Expiration] = []
     private let automaticallyRemovesExpiredValues: Bool
     private var cleanupTask: Task<Void, Never>?
@@ -125,19 +139,33 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 }
     ) throws {
         try self.init(
-            countLimit: countLimit, costLimit: costLimit,
+            countLimit: countLimit, costLimit: costLimit, loadLimit: 64,
+            automaticallyRemovesExpiredValues: automaticallyRemovesExpiredValues,
+            costOfValue: costOfValue
+        )
+    }
+
+    /// Limits concurrent loaders. Zero permits cached reads only. Other initializers use 64.
+    public init(
+        countLimit: Int = .max, costLimit: Int = .max, loadLimit: Int,
+        automaticallyRemovesExpiredValues: Bool = true,
+        costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 }
+    ) throws {
+        try self.init(
+            countLimit: countLimit, costLimit: costLimit, loadLimit: loadLimit,
             automaticallyRemovesExpiredValues: automaticallyRemovesExpiredValues,
             costOfValue: costOfValue, now: { .now }
         )
     }
 
     init(
-        countLimit: Int, costLimit: Int,
+        countLimit: Int, costLimit: Int, loadLimit: Int = 64,
         automaticallyRemovesExpiredValues: Bool = false,
         costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 },
         now: @escaping @Sendable () -> ContinuousClock.Instant
     ) throws {
-        guard countLimit >= 0, costLimit >= 0 else { throw InvalidLimit() }
+        guard countLimit >= 0, costLimit >= 0, loadLimit >= 0 else { throw InvalidLimit() }
+        self.loadLimit = loadLimit
         self.countLimit = countLimit
         self.costLimit = costLimit
         self.costOfValue = costOfValue
@@ -178,28 +206,77 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         try Task.checkCancellation()
         if let cached = value(forKey: key) { return cached }
 
-        let pending: PendingLoad
-        if let existing = pendingLoads[key] {
-            pending = existing
-        } else {
-            nextLoadID &+= 1
-            let task = Task.detached { try await load() }
-            pending = PendingLoad(id: nextLoadID, task: task, cost: cost, ttl: ttl)
-            pendingLoads[key] = pending
+        nextID &+= 1
+        let waiterID = nextID
+        let id = pendingLoads[key] ?? waiterID
+        let parent = LoadContext.loaders[ObjectIdentifier(self)]
+        if let parent, wouldCycle(parent: parent, target: id) {
+            throw LoadError.recursiveLoad
+        }
+        if activeLoads[id] == nil, activeLoads.count >= loadLimit {
+            throw LoadError.limitExceeded
         }
 
-        do {
-            let loaded = try await pending.task.value
-            if pendingLoads[key]?.id == pending.id {
-                pendingLoads[key] = nil
-                insert(loaded, forKey: key, cost: pending.cost, ttl: pending.ttl)
+        let result: Value = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let waiter = Waiter(parent: parent, continuation: continuation)
+                if activeLoads[id] != nil {
+                    activeLoads[id]?[waiterID] = waiter
+                    return
+                }
+                pendingLoads[key] = id
+                activeLoads[id] = [waiterID: waiter]
+                var context = LoadContext.loaders
+                context[ObjectIdentifier(self)] = id
+                Task.detached { [weak self, context] in
+                    let outcome: Result<Value, any Error>
+                    do {
+                        outcome = .success(try await LoadContext.$loaders.withValue(context) {
+                            try await load()
+                        })
+                    } catch {
+                        outcome = .failure(error)
+                    }
+                    await self?.finishLoad(id, forKey: key, cost: cost, ttl: ttl, result: outcome)
+                }
             }
-            try Task.checkCancellation()
-            return loaded
-        } catch {
-            if pendingLoads[key]?.id == pending.id { pendingLoads[key] = nil }
-            throw error
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID, for: id) }
         }
+        try Task.checkCancellation()
+        return result
+    }
+
+    // Walk upstream through live waiters, including independently started loaders.
+    private func wouldCycle(parent: UInt64, target: UInt64) -> Bool {
+        var stack = [parent]
+        var seen: Set<UInt64> = []
+        while let id = stack.popLast() {
+            if id == target { return true }
+            guard seen.insert(id).inserted, let waiters = activeLoads[id] else { continue }
+            for waiter in waiters.values {
+                if let caller = waiter.parent { stack.append(caller) }
+            }
+        }
+        return false
+    }
+
+    private func cancelWaiter(_ waiterID: UInt64, for id: UInt64) {
+        let waiter = activeLoads[id]?.removeValue(forKey: waiterID)
+        waiter?.continuation.resume(throwing: CancellationError())
+    }
+
+    private func finishLoad(
+        _ id: UInt64, forKey key: Key, cost: Int?, ttl: Duration?, result: Result<Value, any Error>
+    ) {
+        guard let waiters = activeLoads.removeValue(forKey: id) else { return }
+        if pendingLoads[key] == id {
+            pendingLoads[key] = nil
+            if case let .success(value) = result {
+                insert(value, forKey: key, cost: cost, ttl: ttl)
+            }
+        }
+        for waiter in waiters.values { waiter.continuation.resume(with: result) }
     }
 
     /// Looks up keys in order in one actor call, recording each hit or miss, including duplicates.
@@ -333,9 +410,9 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         let deadline = instant + min(remaining, .seconds(3600))
         let generation = cleanupGeneration
         scheduledNode = earliest.node
-        cleanupTask = Task.detached(priority: .background) { [weak self] in
+        cleanupTask = Task.detached(priority: .medium) { [weak self] in
             do {
-                try await Task.sleep(until: deadline, clock: .continuous)
+                try await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous)
             } catch {
                 return
             }
@@ -358,6 +435,16 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     private func liveNode(forKey key: Key) -> Node? {
+        if automaticallyRemovesExpiredValues {
+            if let earliest = expirations.first {
+                let instant = now()
+                if earliest.isDue(at: instant) {
+                    purge(at: instant)
+                    rescheduleCleanup()
+                }
+            }
+            return entries[key]
+        }
         guard let node = entries[key] else { return nil }
         if let index = node.expirationIndex, expirations[index].isDue(at: now()) {
             remove(node)
