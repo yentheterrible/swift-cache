@@ -109,7 +109,18 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Uses the cost function when the caller omits an explicit cost.
     public init(
         countLimit: Int = .max, costLimit: Int = .max,
-        automaticallyRemovesExpiredValues: Bool = true,
+        costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 }
+    ) throws {
+        try self.init(
+            countLimit: countLimit, costLimit: costLimit,
+            automaticallyRemovesExpiredValues: true, costOfValue: costOfValue
+        )
+    }
+
+    /// Creates a cache with explicit control over automatic idle expiration.
+    public init(
+        countLimit: Int = .max, costLimit: Int = .max,
+        automaticallyRemovesExpiredValues: Bool,
         costOfValue: @escaping @Sendable (Value) -> Int = { _ in 1 }
     ) throws {
         try self.init(
@@ -275,8 +286,10 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         memoryPressureGeneration &+= 1
         let generation = memoryPressureGeneration
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
-        source.setEventHandler { [weak self] in
-            Task { await self?.handleMemoryPressure(generation: generation) }
+        source.setEventHandler { @Sendable [weak self] in
+            Task { [weak self] in
+                await self?.handleMemoryPressure(generation: generation)
+            }
         }
         memoryPressureSource = source
         source.activate()
@@ -313,14 +326,15 @@ public actor SwiftCache<Key: Hashable & Sendable, Value: Sendable> {
         scheduledNode = nil
         cleanupGeneration &+= 1
         guard let earliest = expirations.first else { return }
-        let elapsed = earliest.start.duration(to: now())
+        let instant = now()
+        let elapsed = earliest.start.duration(to: instant)
         let remaining = elapsed >= earliest.ttl ? .zero : earliest.ttl - elapsed
-        let delay = min(remaining, .seconds(3600))
+        let deadline = instant + min(remaining, .seconds(3600))
         let generation = cleanupGeneration
         scheduledNode = earliest.node
         cleanupTask = Task.detached(priority: .background) { [weak self] in
             do {
-                try await Task.sleep(for: delay)
+                try await Task.sleep(until: deadline, clock: .continuous)
             } catch {
                 return
             }

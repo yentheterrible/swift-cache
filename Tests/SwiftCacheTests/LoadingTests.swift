@@ -150,3 +150,47 @@ private func waitForMisses(_ count: UInt64, in cache: SwiftCache<Int, Int>) asyn
     await cache.stopMonitoringMemoryPressure()
 }
 #endif
+
+@Test func originalInitializerCanBePassedAsAFunction() async throws {
+    let makeCache = SwiftCache<Int, Int>.init(countLimit:costLimit:costOfValue:)
+    let cache = try makeCache(2, 4, { $0 })
+    #expect(await cache.insert(5, forKey: 1) == false)
+}
+
+@Test func staleFailureCannotDetachANewerLoad() async throws {
+    enum Failure: Error { case stale }
+    let cache = try SwiftCache<Int, Int>()
+    let old = LoadGate()
+    let current = LoadGate()
+    let first = Task {
+        try await cache.value(forKey: 1) {
+            _ = await old.load()
+            throw Failure.stale
+        }
+    }
+    try await waitForMisses(1, in: cache)
+    await cache.removeValue(forKey: 1)
+    let second = Task { try await cache.value(forKey: 1) { await current.load() } }
+    try await waitForMisses(2, in: cache)
+    await old.finish(0)
+    do {
+        _ = try await first.value
+        Issue.record("Expected the stale load to fail")
+    } catch Failure.stale {}
+    let third = Task { try await cache.value(forKey: 1) { 99 } }
+    try await waitForMisses(3, in: cache)
+    await current.finish(42)
+    #expect(try await second.value == 42)
+    #expect(try await third.value == 42)
+    #expect(await cache.peek(forKey: 1) == 42)
+}
+
+@Test func idleTimerDoesNotRetainCache() async throws {
+    weak var reference: SwiftCache<Int, Int>?
+    do {
+        let cache = try SwiftCache<Int, Int>()
+        reference = cache
+        await cache.insert(1, forKey: 1, ttl: .seconds(Int64.max))
+    }
+    #expect(reference == nil)
+}

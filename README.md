@@ -4,11 +4,11 @@ A Swift 6 in-memory LRU cache with expiration, strict count and cost limits, and
 
 ## Installation
 
-Add SwiftCache to your SwiftPM manifest. The package is in development and has no versioned release yet; the example tracks `main`.
+Add SwiftCache to your SwiftPM manifest.
 
 ```swift
 // In Package.dependencies
-.package(url: "https://github.com/yentheterrible/swift-cache.git", branch: "main")
+.package(url: "https://github.com/yentheterrible/swift-cache.git", from: "0.1.0")
 
 // In your target's dependencies
 .product(name: "SwiftCache", package: "swift-cache")
@@ -38,7 +38,7 @@ func example() async throws {
 }
 ```
 
-Each cache is an actor. Keys must be `Hashable & Sendable` and values must be `Sendable`. Each operation runs without suspension once it enters the actor. Concurrent requests are serialized in actor execution order. Separate calls can interleave with other tasks, so a separate lookup followed by an insert is not atomic. Use the asynchronous loader API to share work on a miss. Actor isolation covers cache state only. Keep key hashes and equality stable while stored.
+Each cache is an actor. Keys must be `Hashable & Sendable` and values must be `Sendable`. The asynchronous loader suspends while waiting for shared work. Other cache operations run without suspension once they enter the actor. Concurrent requests are serialized in actor execution order. Separate calls can interleave with other tasks, so a separate lookup followed by an insert is not atomic. Use the asynchronous loader API to share work on a miss. Actor isolation covers cache state only. Keep key hashes and equality stable while stored.
 
 To avoid duplicate work on concurrent misses, provide an asynchronous loader:
 
