@@ -1,5 +1,6 @@
 #if os(macOS)
-import Dispatch
+// Import the Foundation overlay for Dispatch source Objective-C metadata on Swift 6.1.
+import Foundation
 #endif
 
 /// Lifetime counters for one cache. Each counter saturates at UInt64.max.
