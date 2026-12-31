@@ -166,6 +166,16 @@ private typealias Cache = SwiftCache<Int, Int>
     #expect(reference != nil)
     await cache.removeAll()
     #expect(reference == nil)
+
+    // Eviction must release an entry as well as a bulk clear.
+    token = Token()
+    reference = token
+    await cache.insert(try #require(token), forKey: 1, ttl: .seconds(60))
+    token = nil
+    #expect(reference != nil)
+    await cache.insert(Token(), forKey: 2)
+    await cache.insert(Token(), forKey: 3)
+    #expect(reference == nil)
 }
 
 @Test func automaticCostAndOverrides() async throws {
