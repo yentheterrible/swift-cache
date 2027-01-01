@@ -147,13 +147,25 @@ private func waitForMisses(_ count: UInt64, in cache: SwiftCache<Int, Int>) asyn
     #expect(reference == nil)
 }
 
-#if os(macOS)
+#if canImport(Darwin)
 @Test func memoryPressureMonitoringCanRestart() async throws {
     let cache = try SwiftCache<Int, Int>()
     await cache.startMonitoringMemoryPressure()
     await cache.startMonitoringMemoryPressure()
+    let old = await cache.memoryPressureGeneration
     await cache.stopMonitoringMemoryPressure()
     await cache.startMonitoringMemoryPressure()
+    await cache.insert(1, forKey: 1)
+    await cache.handleMemoryPressure(generation: old)
+    #expect(await cache.count == 1)
+    let current = await cache.memoryPressureGeneration
+    let gate = LoadGate()
+    let loading = Task { try await cache.value(forKey: 2) { await gate.load() } }
+    try await waitForMisses(1, in: cache)
+    await cache.handleMemoryPressure(generation: current)
+    await gate.finish(2)
+    #expect(try await loading.value == 2)
+    #expect(await cache.count == 0)
     await cache.stopMonitoringMemoryPressure()
 }
 #endif
@@ -274,4 +286,78 @@ private typealias IntCache = SwiftCache<Int, Int>
     await #expect(throws: IntCache.LoadError.limitExceeded) {
         try await disabled.value(forKey: 2) { 2 }
     }
+}
+
+@Test(arguments: [false, true])
+func lastCancellationDetachesOnlyItsOwnLoad(invalidate: Bool) async throws {
+    let cache = try IntCache(loadLimit: 2)
+    let old = LoadGate()
+    let fresh = LoadGate()
+    let (events, signal) = AsyncStream.makeStream(of: String.self)
+    var stream = events.makeAsyncIterator()
+    let waiter = Task {
+        try await cache.value(forKey: 1) {
+            await withTaskCancellationHandler {
+                signal.yield("started")
+                // Intentionally finish after cancellation to exercise stale completion.
+                return await old.load()
+            } onCancel: {
+                signal.yield("cancelled")
+            }
+        }
+    }
+    #expect(await stream.next() == "started")
+    if invalidate { await cache.removeAll() }
+    let replacement = Task {
+        if !invalidate { _ = await waiter.result }
+        return try await cache.value(forKey: 1) { await fresh.load() }
+    }
+    if invalidate { try await waitForMisses(2, in: cache) }
+    waiter.cancel()
+    await #expect(throws: CancellationError.self) { try await waiter.value }
+    signal.finish()
+    #expect(await stream.next() == "cancelled")
+    try await waitForMisses(2, in: cache)
+    await #expect(throws: IntCache.LoadError.limitExceeded) {
+        try await cache.value(forKey: 2) { 2 }
+    }
+    await fresh.finish(42)
+    #expect(try await replacement.value == 42)
+    await old.finish(0)
+    let deadline = ContinuousClock.now + .seconds(5)
+    while await cache.activeLoadCount != 0, ContinuousClock.now < deadline { await Task.yield() }
+    #expect(await cache.activeLoadCount == 0)
+    #expect(await cache.peek(forKey: 1) == 42)
+}
+
+@Test func cancellationAndCompletionRace() async throws {
+    let cache = try IntCache()
+    for key in 0..<100 {
+        let gate = LoadGate()
+        let request = Task { try await cache.value(forKey: key) { await gate.load() } }
+        try await waitForMisses(UInt64(key + 1), in: cache)
+        async let finish: Void = gate.finish(key)
+        request.cancel()
+        await finish
+        do {
+            #expect(try await request.value == key)
+        } catch is CancellationError {}
+        if let value = await cache.peek(forKey: key) { #expect(value == key) }
+    }
+}
+
+@Test func cancelledWaiterCannotPublishALateValue() async throws {
+    let cache = try IntCache()
+    for key in 0..<50 {
+        let gate = LoadGate()
+        let request = Task { try await cache.value(forKey: key) { await gate.load() } }
+        try await waitForMisses(UInt64(key + 1), in: cache)
+        request.cancel()
+        await gate.finish(key)
+        await #expect(throws: CancellationError.self) { try await request.value }
+    }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while await cache.activeLoadCount > 0, ContinuousClock.now < deadline { await Task.yield() }
+    #expect(await cache.activeLoadCount == 0)
+    #expect(await cache.count == 0)
 }
