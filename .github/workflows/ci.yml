@@ -25,3 +25,11 @@ jobs:
             read -r sdk target <<< "$specification"
             xcrun --sdk "$sdk" swiftc -typecheck -parse-as-library -swift-version 6 -warnings-as-errors -target "$target" -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" Sources/SwiftCache/*.swift
           done
+      - name: Run package tests on iOS Simulator
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        timeout-minutes: 10
+        run: |
+          xcodebuild -list
+          xcodebuild -quiet test -scheme SwiftCache-Package \
+            -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
+            -parallel-testing-enabled NO

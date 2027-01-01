@@ -89,5 +89,45 @@ struct Benchmark {
         }
         let timed = await cache.statistics
         precondition(timed.evictions - final.evictions == UInt64(operations - capacity))
+
+        let growingSync = try LockedCache<Int, Int>(countLimit: operations)
+        await measure("Locked insertion") {
+            for i in 0..<operations { growingSync.insert(i, forKey: i) }
+        }
+        precondition(growingSync.count == operations)
+        growingSync.removeAll()
+        let locked = try LockedCache<Int, Int>(countLimit: capacity)
+        for i in 0..<capacity { locked.insert(i, forKey: i) }
+        await measure("Locked lookup") {
+            for i in 0..<operations { _ = locked.value(forKey: i % capacity) }
+        }
+        await measure("Locked insertion with eviction") {
+            for i in 0..<operations { locked.insert(i, forKey: i + capacity) }
+        }
+        precondition(locked.statistics.hits == operations && locked.statistics.evictions == operations)
+        await measure("Locked concurrent mixed") {
+            await withTaskGroup(of: Void.self) { group in
+                for worker in 0..<workers {
+                    group.addTask {
+                        for i in 0..<(operations / workers) {
+                            let key = operations + (i * 31 + worker) % capacity
+                            if i.isMultiple(of: 4) {
+                                locked.insert(i, forKey: key)
+                            } else {
+                                _ = locked.value(forKey: key)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        precondition(locked.statistics.hits == operations + operations * 3 / 4)
+        locked.removeAll()
+        await measure("Locked TTL insertion with eviction") {
+            for i in 0..<operations {
+                locked.insert(i, forKey: i, ttl: .seconds(3600 + i % 31))
+            }
+        }
+        precondition(locked.statistics.evictions == 2 * operations - capacity)
     }
 }
